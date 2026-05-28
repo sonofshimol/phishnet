@@ -396,8 +396,16 @@ def rate_domain_legitimacy(
         "ksp.co.il",
         "walla.co.il",
         "paybox.co.il",
+        "payboxapp.com",
         "nevo.co.il",
         "madlan.co.il",
+        "yad2.co.il",
+        "telebank.co.il",
+        "bitpay.co.il",
+        "boi.gov.il",
+        "boi.org.il",
+        "hot.co.il",
+        "hotmobile.co.il",
     ]
     for b in additional_brands:
         if b not in extended_whitelist:
@@ -483,7 +491,12 @@ def rate_domain_legitimacy(
                     detection_method=method,
                 )
 
-    # 3. Find the closest match from the whitelist by base domain
+    # 3. Find the closest match from the whitelist by base domain using visual lookalike normalization
+    def normalize_lookalikes(text: str) -> str:
+        return text.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
+
+    norm_unknown_base = normalize_lookalikes(unknown_base)
+
     best_dist: int = 999
     best_ratio: float = 0.0
     best_match_orig: str = ""
@@ -491,9 +504,10 @@ def rate_domain_legitimacy(
 
     for w_orig in extended_whitelist:
         w_base = extract_base_domain(w_orig)
-        dist = levenshtein_distance(unknown_base, w_base)
+        norm_w_base = normalize_lookalikes(w_base)
+        dist = levenshtein_distance(norm_unknown_base, norm_w_base)
 
-        max_len = max(len(unknown_base), len(w_base))
+        max_len = max(len(norm_unknown_base), len(norm_w_base))
         ratio = 1.0 - (dist / max_len) if max_len > 0 else 0.0
 
         if ratio > best_ratio or (ratio == best_ratio and dist < best_dist):
@@ -507,29 +521,64 @@ def rate_domain_legitimacy(
     if best_dist == 0:
         is_tld_spoof = True
 
+    # Check for combo-squatting or brand inclusions
+    # only for brand bases of length >= 3 to avoid short false positives
+    is_combo_squot = False
+    combo_brand = ""
+    for w_orig in extended_whitelist:
+        w_base = extract_base_domain(w_orig)
+        norm_w_base = normalize_lookalikes(w_base)
+        if len(norm_w_base) >= 3:
+            # Check if brand base is in the unknown base (e.g. cellcom-login, yad2-deals)
+            if norm_w_base in norm_unknown_base and norm_w_base != norm_unknown_base:
+                # Ensure it's separated by hyphen, dot, or has a small length difference
+                if (
+                    f"{norm_w_base}-" in norm_unknown_base or 
+                    f"-{norm_w_base}" in norm_unknown_base or
+                    (len(norm_unknown_base) - len(norm_w_base) <= 3)
+                ):
+                    is_combo_squot = True
+                    combo_brand = w_orig
+                    break
+
+    trigger_typosquatting = (
+        is_tld_spoof or 
+        best_ratio >= 0.70 or 
+        is_combo_squot or
+        (best_dist <= 2 and len(norm_unknown_base) >= 4)
+    )
+
     # 4. Integrate Brand Similarity (Typosquatting Check)
-    if is_tld_spoof or best_ratio >= 0.70:
-        risk_score = 0
-        risk_level = "LOW"
-        if is_tld_spoof:
+    if trigger_typosquatting:
+        risk_score = 95
+        risk_level = "HIGH"
+        method = "Edit Distance / Typosquatting Match"
+        
+        if is_combo_squot:
+            method = f"Combo-squatting Match (Impersonating brand: {combo_brand})"
+        elif is_tld_spoof:
+            method = f"TLD Spoofing Match (Impersonating brand: {best_match_orig})"
+        elif best_dist <= 2:
             risk_score = 95
             risk_level = "HIGH"
+            method = f"Typosquatting Match (Similarity: {best_ratio*100:.1f}%)"
         else:
             risk_score = int(best_ratio * 100)
             risk_level = "HIGH" if best_dist <= 2 else "MEDIUM"
+            method = f"Typosquatting Match (Similarity: {best_ratio*100:.1f}%)"
 
         return LegitimacyRating(
             unknown_url=unknown_url,
             unknown_base=unknown_base,
-            closest_match=best_match_orig,
-            closest_base=best_match_base,
-            edit_distance=best_dist,
-            similarity_ratio=best_ratio,
+            closest_match=best_match_orig if not is_combo_squot else combo_brand,
+            closest_base=best_match_base if not is_combo_squot else extract_base_domain(combo_brand),
+            edit_distance=best_dist if not is_combo_squot else 999,
+            similarity_ratio=best_ratio if not is_combo_squot else 0.0,
             risk_score=risk_score,
             risk_level=risk_level,
             is_whitelisted=False,
             is_tld_spoof=is_tld_spoof,
-            detection_method="Edit Distance / Typosquatting Match",
+            detection_method=method,
         )
 
     # 5. Fallback to Machine Learning Classifier
