@@ -42,6 +42,27 @@ FEATURES: list[str] = [
 ]
 
 
+MULTI_TENANT_PLATFORMS: set[str] = {
+    "wpengine.com",
+    "firebaseapp.com",
+    "snip.ly",
+    "github.io",
+    "pages.dev",
+    "vercel.app",
+    "netlify.app",
+    "blogspot.com",
+    "wordpress.com",
+    "herokuapp.com",
+    "web.app",
+    "cutt.ly",
+    "shorturl.at",
+    "rb.gy",
+    "s3.amazonaws.com",
+    "storage.googleapis.com",
+    "azurewebsites.net",
+}
+
+
 class LegitimacyRating(TypedDict):
     unknown_url: str
     unknown_base: str
@@ -494,7 +515,7 @@ def rate_domain_legitimacy(
         cleaned_whitelist.append(extract_registered_domain(item))
 
     # 1. Exact match checking (whitelisted) - CHECKED FIRST!
-    if unknown_reg_domain in cleaned_whitelist:
+    if unknown_reg_domain in cleaned_whitelist and unknown_reg_domain not in MULTI_TENANT_PLATFORMS:
         whitelist_idx = cleaned_whitelist.index(unknown_reg_domain)
         w_orig = extended_whitelist[whitelist_idx]
         w_base = extract_base_domain(w_orig)
@@ -649,21 +670,33 @@ def rate_domain_legitimacy(
     parts = unknown_reg_domain.split(".")
     tld = parts[-1].lower() if len(parts) > 1 else ""
 
+    host_segments = host_clean.split(".")
+    subdomain_segments = [seg for seg in host_segments[:-1] if seg] if len(host_segments) > 1 else [host_clean]
+    if unknown_base not in subdomain_segments:
+        subdomain_segments.append(unknown_base)
+
+    # 1. Check Authority Word Abuse (Layer 3.8) across all subdomain segments
     has_auth_word = False
     matched_word = ""
-    for word in authority_words:
-        if word in unknown_base:
-            if (
-                word == unknown_base
-                or f"{word}-" in unknown_base
-                or f"-{word}" in unknown_base
-                or f"{word}." in unknown_base
-                or unknown_base.startswith(word)
-                or unknown_base.endswith(word)
-            ):
-                has_auth_word = True
-                matched_word = word
-                break
+    matched_segment = ""
+    for seg in subdomain_segments:
+        norm_seg = seg.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
+        for word in authority_words:
+            if word in norm_seg:
+                if (
+                    word == norm_seg
+                    or f"{word}-" in norm_seg
+                    or f"-{word}" in norm_seg
+                    or f"{word}." in norm_seg
+                    or norm_seg.startswith(word)
+                    or norm_seg.endswith(word)
+                ):
+                    has_auth_word = True
+                    matched_word = word
+                    matched_segment = seg
+                    break
+        if has_auth_word:
+            break
 
     if has_auth_word and tld in suspicious_tlds:
         return LegitimacyRating(
@@ -677,26 +710,30 @@ def rate_domain_legitimacy(
             risk_level="HIGH",
             is_whitelisted=False,
             is_tld_spoof=False,
-            detection_method=f"Authority Word Abuse: '{matched_word}' in domain base with untrusted TLD '.{tld}'",
+            detection_method=f"Authority Word Abuse: '{matched_word}' in host segment '{matched_segment}' with untrusted TLD '.{tld}'",
         )
 
-    # 2.9 Sub-Brand & Abbreviation Typosquatting Map (Layer 4.2)
+    # 2. Check Sub-Brand Abbreviation (Layer 4.2) across all subdomain segments
     brand_subbrands = {
         "israelpost": {"ipost", "postel", "post-il", "ilpost"},
         "bankhapoalim": {"poalim", "hapoalim", "poal"},
         "bankdiscount": {"discount", "telebank", "dscnt"},
-        "leumi": {"leum", "luemi"},
+        "leumi": {"leum", "luemi", "leumi"},
         "payboxapp": {"paybox", "pbox"},
     }
 
-    norm_unknown_base = unknown_base.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
-    
     matched_parent_brand = None
-    for parent_brand, subbrands in brand_subbrands.items():
-        for sub in subbrands:
-            norm_sub = sub.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
-            if norm_sub == norm_unknown_base or norm_sub in norm_unknown_base:
-                matched_parent_brand = parent_brand
+    matched_sub_segment = ""
+    for seg in subdomain_segments:
+        norm_seg = seg.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
+        for parent_brand, subbrands in brand_subbrands.items():
+            for sub in subbrands:
+                norm_sub = sub.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
+                if norm_sub == norm_seg or norm_sub in norm_seg:
+                    matched_parent_brand = parent_brand
+                    matched_sub_segment = seg
+                    break
+            if matched_parent_brand:
                 break
         if matched_parent_brand:
             break
@@ -710,8 +747,9 @@ def rate_domain_legitimacy(
                 
         w_base = extract_base_domain(target_orig)
         norm_w_base = w_base.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
-        dist = levenshtein_distance(norm_unknown_base, norm_w_base)
-        max_len = max(len(norm_unknown_base), len(norm_w_base))
+        norm_seg = matched_sub_segment.lower().replace("0", "o").replace("1", "l").replace("rn", "m")
+        dist = levenshtein_distance(norm_seg, norm_w_base)
+        max_len = max(len(norm_seg), len(norm_w_base))
         ratio = 1.0 - (dist / max_len) if max_len > 0 else 0.0
 
         return LegitimacyRating(
@@ -725,8 +763,25 @@ def rate_domain_legitimacy(
             risk_level="HIGH",
             is_whitelisted=False,
             is_tld_spoof=False,
-            detection_method=f"Brand Abbreviation / Sub-brand Impersonation (mimicking {target_orig})",
+            detection_method=f"Brand Abbreviation / Sub-brand Impersonation: '{matched_sub_segment}' mimicking '{target_orig}'",
         )
+
+    # 3. Check Deceptive Entity Suffix LLC/Ltd (Layer 4.5)
+    if unknown_base.endswith(("llc", "ltd")) and tld in suspicious_tlds:
+        if len(unknown_base) >= 5:
+            return LegitimacyRating(
+                unknown_url=unknown_url,
+                unknown_base=unknown_base,
+                closest_match="N/A",
+                closest_base="N/A",
+                edit_distance=999,
+                similarity_ratio=0.0,
+                risk_score=75,
+                risk_level="MEDIUM",
+                is_whitelisted=False,
+                is_tld_spoof=False,
+                detection_method="Deceptive Entity Suffix (Contains 'llc'/'ltd' on generic TLD)",
+            )
 
     # 3. Find the closest match from the whitelist by base domain using visual lookalike normalization
     def normalize_lookalikes(text: str) -> str:
