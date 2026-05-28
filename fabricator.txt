@@ -1,0 +1,129 @@
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+# Load the original workbook to get the legitimate domains
+try:
+    wb_orig = openpyxl.load_workbook("phishing_whitelist_database.xlsx")
+    ws_orig = wb_orig.active
+    
+    # Extract data starting from row 8 (where the DB starts)
+    original_data = []
+    for row in range(8, ws_orig.max_row + 1):
+        cat = ws_orig.cell(row=row, column=1).value
+        name = ws_orig.cell(row=row, column=2).value
+        domain = ws_orig.cell(row=row, column=3).value
+        if domain:
+            original_data.append({"cat": cat, "name": name, "domain": domain})
+except Exception as e:
+    print(f"Error loading original file: {e}")
+    # Fallback to a hardcoded subset if file is missing in this session
+    original_data = [
+        {"cat": "בנקים ופיננסים", "name": "בנק הפועלים", "domain": "bankhapoalim.co.il"},
+        {"cat": "בנקים ופיננסים", "name": "בנק לאומי", "domain": "leumi.co.il"},
+        {"cat": "תשתיות ותקשורת", "name": "חברת החשמל לישראל", "domain": "iec.co.il"},
+        {"cat": "תשתיות ותקשורת", "name": "דואר ישראל", "domain": "israelpost.co.il"},
+        {"cat": "בריאות ורפואה", "name": "שירותי בריאות כללית", "domain": "clalit.co.il"}
+    ]
+
+# Helper to generate homographs
+def make_homograph(base_name, variation=1):
+    replacements = {'o': '0', 'l': '1', 'i': '1', 'e': 'c', 'a': 'q', 'm': 'rn'}
+    new_name = base_name
+    replaced = False
+    for old, new in replacements.items():
+        if old in new_name:
+            if variation == 1:
+                new_name = new_name.replace(old, new, 1)
+                replaced = True
+                break
+            else:
+                # Replace the last occurrence for variation 2
+                parts = new_name.rsplit(old, 1)
+                new_name = new.join(parts)
+                replaced = True
+                break
+    if not replaced:
+        new_name = base_name + ("1" if variation == 1 else "0")
+    return new_name
+
+# Generate simulation data
+simulation_rows = []
+for item in original_data:
+    domain = item["domain"]
+    parts = domain.split(".", 1)
+    base = parts[0]
+    tld = parts[1] if len(parts) > 1 else "com"
+    
+    # 10 variations per domain
+    variations = [
+        (f"{base}-update.com", "תוספת מילים (Look-alike)"),
+        (f"login-{base}.{tld}", "תוספת מילים (Look-alike)"),
+        (f"{base}-security.net", "תוספת מילים (Look-alike)"),
+        (f"{domain}.verification-center.xyz", "סאב-דומיין מטעה (Subdomain)"),
+        (f"{base}.support-sys.com", "סאב-דומיין מטעה (Subdomain)"),
+        (f"{base}.com", "זיוף סיומת (TLD Spoofing)"),
+        (f"{base}.cc", "זיוף סיומת (TLD Spoofing)"),
+        (f"{base}.xyz", "זיוף סיומת (TLD Spoofing)"),
+        (f"{make_homograph(base, 1)}.{tld}", "החלפת אותיות (Homograph Attack)"),
+        (f"{make_homograph(base, 2)}.{tld}", "החלפת אותיות (Homograph Attack)")
+    ]
+    
+    for var_domain, technique in variations:
+        simulation_rows.append([item["cat"], item["name"], item["domain"], var_domain, technique])
+
+# Create new workbook
+wb_sim = openpyxl.Workbook()
+ws_sim = wb_sim.active
+ws_sim.title = "סימולציית פישינג"
+ws_sim.views.sheetView[0].rightToLeft = True
+
+# Styles
+font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+font_data = Font(name="Calibri", size=11)
+font_malicious = Font(name="Courier New", size=11, bold=True, color="B22222")
+fill_header = PatternFill(start_color="8B0000", end_color="8B0000", fill_type="solid")
+fill_zebra = PatternFill(start_color="FFF0F5", end_color="FFF0F5", fill_type="solid")
+thin_border = Border(left=Side(style='thin', color='D9D9D9'), right=Side(style='thin', color='D9D9D9'), top=Side(style='thin', color='D9D9D9'), bottom=Side(style='thin', color='D9D9D9'))
+align_center = Alignment(horizontal="center", vertical="center")
+align_left = Alignment(horizontal="left", vertical="center")
+
+# Headers
+headers = ["קטגוריה", "הגוף המקורי", "דומיין מקורי (תקין)", "כתובת פישינג (סימולציה)", "טכניקת זיוף"]
+for col_idx, text in enumerate(headers, 1):
+    cell = ws_sim.cell(row=1, column=col_idx, value=text)
+    cell.font = font_header
+    cell.fill = fill_header
+    cell.alignment = align_center
+    cell.border = thin_border
+
+# Data
+for row_idx, row_data in enumerate(simulation_rows, 2):
+    is_even = row_idx % 2 == 0
+    for col_idx, value in enumerate(row_data, 1):
+        cell = ws_sim.cell(row=row_idx, column=col_idx, value=value)
+        cell.border = thin_border
+        if is_even:
+            cell.fill = fill_zebra
+        
+        if col_idx in [3, 4]:
+            cell.alignment = align_left
+            cell.font = font_malicious if col_idx == 4 else font_data
+        else:
+            cell.alignment = align_center
+            cell.font = font_data
+
+# Adjust widths
+for col in ws_sim.columns:
+    max_len = 0
+    col_letter = get_column_letter(col[0].column)
+    for cell in col:
+        if cell.value:
+            max_len = max(max_len, len(str(cell.value)))
+    ws_sim.column_dimensions[col_letter].width = max(max_len + 4, 15)
+
+ws_sim.freeze_panes = "A2"
+
+filename_sim = "phishing_simulation_dataset.xlsx"
+wb_sim.save(filename_sim)
+print(f"Simulation file created: {filename_sim} with {len(simulation_rows)} malicious URLs.")

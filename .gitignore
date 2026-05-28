@@ -1,0 +1,27 @@
+# Virtual environment
+.venv/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ruff_cache/
+
+# Excel results / blind checks (temporary outputs)
+*results.xlsx
+*inspect*.py
+*test*.py
+compare_results.py
+find_git.py
+find_gh.py
+check_env.py
+print_1807.py
+test_regex.py
+test_lev.py
+
+# Excel files should generally be kept except the source databases
+# we can keep dataset_phishing.csv and phishing_whitelist_database.xlsx
