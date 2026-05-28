@@ -1,6 +1,10 @@
 import codecs
+import ipaddress
+import os
 import re
+import socket
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import TypedDict
@@ -300,7 +304,6 @@ def evaluate_regex_rules(url: str, rules: list[tuple[str, str]]) -> str | None:
     return None
 
 
-
 class PhishingMLClassifier:
     """Machine learning model classifier using RandomForest."""
 
@@ -333,11 +336,53 @@ class PhishingMLClassifier:
         return float(prob)
 
 
+def extract_redirect_target(url: str) -> str | None:
+    """Scans the URL query parameters and path for external redirected URLs."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        # Check query parameters
+        params = urllib.parse.parse_qs(parsed.query)
+        redirect_keys = {
+            "url",
+            "redirect",
+            "next",
+            "link",
+            "redir",
+            "to",
+            "target",
+            "dest",
+            "destination",
+        }
+
+        # 1. Search query parameters
+        for key, vals in params.items():
+            if any(rk in key.lower() for rk in redirect_keys):
+                for val in vals:
+                    val_str = str(val).strip()
+                    if val_str.startswith(("http://", "https://", "www.")):
+                        return val_str
+                    if "." in val_str and "/" in val_str:
+                        if not val_str.startswith(("http://", "https://")):
+                            return "http://" + val_str
+                        return val_str
+
+        # 2. Search path for embedded URLs
+        path_lower = parsed.path.lower()
+        if "http://" in path_lower or "https://" in path_lower:
+            idx = parsed.path.find("http")
+            if idx != -1:
+                return parsed.path[idx:]
+    except Exception:
+        pass
+    return None
+
+
 def rate_domain_legitimacy(
     unknown_url: str,
     whitelist: list[str],
     rules: list[tuple[str, str]] | None = None,
     ml_classifier: PhishingMLClassifier | None = None,
+    depth: int = 0,
 ) -> LegitimacyRating:
     """Rates the legitimacy of an unknown URL using a hybrid approach."""
     # Decode any Punycode parts to Unicode and check for Mixed-Script Homograph Attacks
@@ -381,6 +426,32 @@ def rate_domain_legitimacy(
     unknown_reg_domain: str = extract_registered_domain(decoded_url)
     unknown_base: str = extract_base_domain(unknown_reg_domain)
 
+    # Check for Open Redirect Attacks (recursively evaluate if domain differs)
+    if depth == 0:
+        redirect_target = extract_redirect_target(decoded_url)
+        if redirect_target:
+            target_reg = extract_registered_domain(redirect_target)
+            if target_reg and target_reg != unknown_reg_domain:
+                # Recursively rate the redirect destination
+                dest_res = rate_domain_legitimacy(
+                    redirect_target, whitelist, rules, ml_classifier, depth=1
+                )
+                # If target is malicious, flag immediately
+                if dest_res["risk_score"] >= 40:
+                    return LegitimacyRating(
+                        unknown_url=unknown_url,
+                        unknown_base=unknown_base,
+                        closest_match="N/A",
+                        closest_base="N/A",
+                        edit_distance=999,
+                        similarity_ratio=0.0,
+                        risk_score=99,
+                        risk_level="HIGH",
+                        is_whitelisted=False,
+                        is_tld_spoof=False,
+                        detection_method=f"Open Redirect Abuse: Redirects to {redirect_target} (Risk: {dest_res['risk_level']})",
+                    )
+
     # Clean and extend the whitelist with famous/secondary brand domains
     extended_whitelist = list(whitelist)
     additional_brands = [
@@ -406,6 +477,12 @@ def rate_domain_legitimacy(
         "boi.org.il",
         "hot.co.il",
         "hotmobile.co.il",
+        "terminalx.com",
+        "zap.co.il",
+        "jerusalem.muni.il",
+        "tel-aviv.gov.il",
+        "muni.il",
+        "mizrahitfahot.co.il",
     ]
     for b in additional_brands:
         if b not in extended_whitelist:
@@ -533,19 +610,19 @@ def rate_domain_legitimacy(
             if norm_w_base in norm_unknown_base and norm_w_base != norm_unknown_base:
                 # Ensure it's separated by hyphen, dot, or has a small length difference
                 if (
-                    f"{norm_w_base}-" in norm_unknown_base or 
-                    f"-{norm_w_base}" in norm_unknown_base or
-                    (len(norm_unknown_base) - len(norm_w_base) <= 3)
+                    f"{norm_w_base}-" in norm_unknown_base
+                    or f"-{norm_w_base}" in norm_unknown_base
+                    or (len(norm_unknown_base) - len(norm_w_base) <= 3)
                 ):
                     is_combo_squot = True
                     combo_brand = w_orig
                     break
 
     trigger_typosquatting = (
-        is_tld_spoof or 
-        best_ratio >= 0.70 or 
-        is_combo_squot or
-        (best_dist <= 2 and len(norm_unknown_base) >= 4)
+        is_tld_spoof
+        or best_ratio >= 0.70
+        or is_combo_squot
+        or (best_dist <= 2 and len(norm_unknown_base) >= 4)
     )
 
     # 4. Integrate Brand Similarity (Typosquatting Check)
@@ -553,7 +630,7 @@ def rate_domain_legitimacy(
         risk_score = 95
         risk_level = "HIGH"
         method = "Edit Distance / Typosquatting Match"
-        
+
         if is_combo_squot:
             method = f"Combo-squatting Match (Impersonating brand: {combo_brand})"
         elif is_tld_spoof:
@@ -561,17 +638,19 @@ def rate_domain_legitimacy(
         elif best_dist <= 2:
             risk_score = 95
             risk_level = "HIGH"
-            method = f"Typosquatting Match (Similarity: {best_ratio*100:.1f}%)"
+            method = f"Typosquatting Match (Similarity: {best_ratio * 100:.1f}%)"
         else:
             risk_score = int(best_ratio * 100)
             risk_level = "HIGH" if best_dist <= 2 else "MEDIUM"
-            method = f"Typosquatting Match (Similarity: {best_ratio*100:.1f}%)"
+            method = f"Typosquatting Match (Similarity: {best_ratio * 100:.1f}%)"
 
         return LegitimacyRating(
             unknown_url=unknown_url,
             unknown_base=unknown_base,
             closest_match=best_match_orig if not is_combo_squot else combo_brand,
-            closest_base=best_match_base if not is_combo_squot else extract_base_domain(combo_brand),
+            closest_base=best_match_base
+            if not is_combo_squot
+            else extract_base_domain(combo_brand),
             edit_distance=best_dist if not is_combo_squot else 999,
             similarity_ratio=best_ratio if not is_combo_squot else 0.0,
             risk_score=risk_score,
@@ -646,53 +725,135 @@ def is_shortening_service(url: str) -> bool:
         "is.gd",
         "buff.ly",
         "bit.do",
+        "cutt.ly",
+        "rb.gy",
+        "shorturl.at",
     }
     return host_clean in shorteners or extract_registered_domain(url) in shorteners
 
 
-def resolve_redirect(url: str) -> str:
-    """Follows HTTP redirects and parses warning pages (e.g. Bit.ly warning page)
-
-    to find the true landing page URL.
+def resolve_redirect(url: str, proxy: str | None = None) -> str:
+    """Follows HTTP redirects securely, validates DNS to prevent SSRF,
+    supports optional proxy routing, and parses warning pages (e.g. Bit.ly warning page)
+    to find the true landing page URL using a safe HEAD request with restricted GET fallback.
     """
     target_url = url.strip()
     if not target_url.startswith(("http://", "https://")):
         target_url = "http://" + target_url
 
-    # Create unverified SSL context to bypass potential verification
-    # errors on some systems
+    try:
+        parsed = urllib.parse.urlparse(target_url)
+        hostname = parsed.hostname
+        if not hostname:
+            return url
+    except Exception:
+        return url
+
+    # 1. SSRF & Private IP Protection
+    try:
+        addr_info = socket.getaddrinfo(hostname, None)
+        resolved_ips = [info[4][0] for info in addr_info if info[4]]
+    except Exception:
+        # If DNS resolution fails, return original url immediately
+        return url
+
+    for ip_str in resolved_ips:
+        if not ip_str:
+            continue
+        try:
+            ip = ipaddress.ip_address(ip_str)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_unspecified
+                or ip.is_reserved
+            ):
+                # SSRF Attack Blocked: Target redirects to private/local network
+                return url
+        except Exception:
+            # If IP parsing fails, treat as unsafe/invalid to be secure
+            return url
+
+    # 2. Proxy Configuration
+    proxies = {}
+    if proxy:
+        proxies = {"http": proxy, "https": proxy}
+    elif "PHISH_NET_PROXY" in os.environ:
+        p_env = os.environ["PHISH_NET_PROXY"]
+        if p_env.strip():
+            proxies = {"http": p_env, "https": p_env}
+    elif "http_proxy" in os.environ or "https_proxy" in os.environ:
+        # Fallback to standard environment proxy variables if set
+        p_http = os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+        p_https = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+        if p_http:
+            proxies["http"] = p_http
+        if p_https:
+            proxies["https"] = p_https
+
+    # Create unverified SSL context to bypass potential verification errors on some systems
     context = ssl._create_unverified_context()
 
-    # User-agent to prevent blocks by shortening services
-    req = urllib.request.Request(
-        target_url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0.0.0 Safari/537.36"
-            )
-        },
-    )
+    handlers = [urllib.request.HTTPSHandler(context=context)]
+    if proxies:
+        handlers.append(urllib.request.ProxyHandler(proxies))
 
+    opener = urllib.request.build_opener(*handlers)
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        )
+    }
+
+    # Helper function to scrape bit.ly clickthrough if it is a bit.ly warning page
+    def check_bitly_warning(response_obj, final_u: str) -> str:
+        if "bit.ly" in target_url or "bitly.com" in final_u:
+            try:
+                # Read only first 100KB to prevent memory issues
+                html = response_obj.read(102400).decode("utf-8", errors="ignore")
+                match = re.search(r'id="clickthrough"[^>]*href="([^"]+)"', html)
+                if not match:
+                    match = re.search(r'href="([^"]+)"[^>]*id="clickthrough"', html)
+                if match:
+                    return str(match.group(1))
+            except Exception:
+                pass
+        return final_u
+
+    # 3. Safe HTTP HEAD Request
+    req_head = urllib.request.Request(target_url, headers=headers, method="HEAD")
     try:
-        # We set a 5-second timeout to avoid locking up on dead links
-        with urllib.request.urlopen(req, timeout=5, context=context) as response:
+        with opener.open(req_head, timeout=5) as response:
             final_url = str(response.geturl())
-
-            # Specific check for Bit.ly spam/warning page
+            # For HEAD request, we can't scrape body directly since it has no body,
+            # but if it lands on a bit.ly page, we will make a restricted GET request to fetch the warning body.
             if "bit.ly" in target_url or "bitly.com" in final_url:
+                req_get = urllib.request.Request(
+                    final_url, headers=headers, method="GET"
+                )
                 try:
-                    html = response.read().decode("utf-8", errors="ignore")
-                    match = re.search(r'id="clickthrough"[^>]*href="([^"]+)"', html)
-                    if not match:
-                        match = re.search(r'href="([^"]+)"[^>]*id="clickthrough"', html)
-                    if match:
-                        return str(match.group(1))
+                    with opener.open(req_get, timeout=5) as resp_get:
+                        return check_bitly_warning(resp_get, str(resp_get.geturl()))
                 except Exception:
                     pass
-
             return final_url
+    except urllib.error.HTTPError as e:
+        # Fall back to GET only if HEAD is not supported (405 or 501)
+        if e.code in (405, 501):
+            req_get = urllib.request.Request(target_url, headers=headers, method="GET")
+            try:
+                with opener.open(req_get, timeout=5) as response:
+                    final_url = str(response.geturl())
+                    return check_bitly_warning(response, final_url)
+            except Exception:
+                return url
+        else:
+            return url
     except Exception:
         return url
 
@@ -754,9 +915,7 @@ def decode_punycode_url(url: str) -> str:
             # Reconstruct the URL with the decoded hostname
             if parsed.netloc:
                 # Keep port if present
-                port_suffix = (
-                    ":" + hostname.split(":", 1)[1] if ":" in hostname else ""
-                )
+                port_suffix = ":" + hostname.split(":", 1)[1] if ":" in hostname else ""
                 new_netloc = decoded_host + port_suffix
                 new_parsed = parsed._replace(netloc=new_netloc)
                 return urllib.parse.urlunparse(new_parsed)
